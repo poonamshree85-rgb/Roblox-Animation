@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #000; width: 100%; height: 100%; }
+  canvas { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<script type="module">
+import * as THREE from './vendor/three.module.js';
+import { createR6Rig, updateR6Rig } from './r6.js';
+import { lookFor, buildSet, createPropMesh } from './sets.js';
+
+function evalPath(path, t) {
+  if (!path || path.length === 0) return [0, 0, 0, 0];
+  const keys = [...path].sort((a, b) => a[0] - b[0]);
+  const pt = (k) => [k[1], k[2], k[4] ?? 0, k[3] ?? 0];
+  if (t <= keys[0][0]) return pt(keys[0]);
+  for (let i = 0; i < keys.length - 1; i++) {
+    const k0 = keys[i], k1 = keys[i + 1];
+    if (t <= k1[0]) {
+      const u = (t - k0[0]) / Math.max(1e-6, k1[0] - k0[0]);
+      const p0 = pt(k0), p1 = pt(k1);
+      return p0.map((v, idx) => v + (p1[idx] - v) * u);
+    }
+  }
+  return pt(keys[keys.length - 1]);
+}
+
+async function init() {
+  const qs = new URLSearchParams(location.search);
+  const [W, H] = (qs.get('res') || '540x960').split('x').map(Number);
+  const lookOverride = qs.get('look') || null;
+  const quality = qs.get('quality') || 'preview';
+
+  const bake = await (await fetch('/bake.json')).json();
+  const setName = bake.set || 'baseplate';
+  const lk = lookFor(setName, lookOverride || bake.look);
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+  renderer.setSize(W, H, false);
+  renderer.setPixelRatio(1);
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.05;
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  document.body.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(lk.sky);
+  if (lk.fog) scene.fog = new THREE.Fog(lk.fog, lk.fogNear, lk.fogFar);
+
+  const camera = new THREE.PerspectiveCamera(50, W / H, 0.2, 600);
+
+  // World group rotates Blender (+Z up, +Y forward) -> Three.js (+Y up, -Z forward)
+  const worldGroup = new THREE.Group();
+  worldGroup.rotation.x = -Math.PI / 2;
+  scene.add(worldGroup);
+
+  // Lights
+  const hemi = new THREE.HemisphereLight(lk.ambSky, lk.ambGnd, lk.ambInt);
+  scene.add(hemi);
+  scene.add(new THREE.AmbientLight('#ffffff', 0.32));
+
+  const sun = new THREE.DirectionalLight(lk.sunColor, lk.sunInt);
+  const elev = THREE.MathUtils.degToRad(lk.sunElev);
+  const az = THREE.MathUtils.degToRad(lk.sunAz);
+  const sDist = 80;
+  sun.position.set(
+    sDist * Math.cos(elev) * Math.sin(az),
+    sDist * Math.sin(elev),
+    -sDist * Math.cos(elev) * Math.cos(az)
+  );
+  sun.castShadow = true;
+  const smRes = quality === 'final' ? 2048 : 1024;
+  sun.shadow.mapSize.set(smRes, smRes);
+  sun.shadow.camera.near = 1;
+  sun.shadow.camera.far = 220;
+  sun.shadow.camera.left = -45;
+  sun.shadow.camera.right = 45;
+  sun.shadow.camera.top = 45;
+  sun.shadow.camera.bottom = -45;
+  sun.shadow.bias = -0.0008;
+  scene.add(sun);
+
+  // Build Set
+  buildSet(setName, worldGroup, THREE);
+
+  // Build R6 Actors
+  const rigs = {};
+  const actorsMap = bake.actors || {};
+  const heldMap = bake.held || {};
+  for (const [name, avatar] of Object.entries(actorsMap)) {
+    const rig = createR6Rig(name, avatar, THREE);
+    worldGroup.add(rig.root);
+    rigs[name] = rig;
+    rig.root.name = 'rig:' + name;
+
+    // Attach held items if any
+    if (heldMap[name]) {
+      const hList = Array.isArray(heldMap[name]) ? heldMap[name] : [heldMap[name]];
+      rig.heldMeshes = [];
+      for (const h of hList) {
+        const itemName = typeof h === 'string' ? h : (h.item || h.prop || 'phone');
+        const mesh = createPropMesh({ prop: itemName }, THREE);
+        mesh.visible = false;
+        rig.handAnchor.add(mesh);
+        rig.heldMeshes.push({ mesh, t0: h.t0 ?? -1, t1: h.t1 ?? 9999 });
+      }
+    }
+  }
+
+  // Build Props
+  const propObjs = [];
+  for (const p of (bake.props || [])) {
+    const mesh = createPropMesh(p, THREE);
+    if (p.pos) mesh.position.set(p.pos[0], p.pos[1], p.pos[2] ?? 0);
+    if (p.yaw) mesh.rotation.z = THREE.MathUtils.degToRad(p.yaw);
+    worldGroup.add(mesh);
+    propObjs.push({ spec: p, mesh });
+  }
+
+  // Effects pool
+  const fxGroup = new THREE.Group();
+  worldGroup.add(fxGroup);
+
+  window.__RIGS__ = rigs;
+  const jointOrder = bake.joint_order || {};
+
+  window.renderFrame = async (idx) => {
+    const fr = bake.frames[Math.max(0, Math.min(bake.frames.length - 1, idx))];
+    const t = fr.t || 0;
+
+    // Camera
+    const cam = fr.cam;
+    camera.fov = cam.fov || 50;
+    camera.updateProjectionMatrix();
+    camera.position.set(cam.pos[0], cam.pos[2], -cam.pos[1]);
+    camera.lookAt(cam.target[0], cam.target[2], -cam.target[1]);
+    if (cam.roll) camera.rotateZ(THREE.MathUtils.degToRad(cam.roll));
+    if (cam.sx || cam.sy) {
+      camera.setViewOffset(W, H, (cam.sx || 0) * W, -(cam.sy || 0) * H, W, H);
+    } else {
+      camera.clearViewOffset();
+    }
+
+    // Actors
+    for (const [name, rig] of Object.entries(rigs)) {
+      const st = fr.actors[name];
+      updateR6Rig(rig, st, jointOrder, THREE);
+      if (rig.heldMeshes) {
+        for (const hm of rig.heldMeshes) {
+          hm.mesh.visible = Boolean(st && st.vis !== false && t >= hm.t0 && t <= hm.t1);
+        }
+      }
+    }
+
+    // Moving props
+    for (const po of propObjs) {
+      if (po.spec.path && po.spec.path.length > 0) {
+        const [px, py, pz, pyaw] = evalPath(po.spec.path, t);
+        po.mesh.position.set(px, py, pz);
+        po.mesh.rotation.z = THREE.MathUtils.degToRad(pyaw);
+      }
+    }
+
+    // Simple procedural burst/sparkle/dust effects
+    while (fxGroup.children.length > 0) fxGroup.remove(fxGroup.children[0]);
+    for (const ef of (bake.effects || [])) {
+      const dt = t - ef.t;
+      if (dt < 0 || dt > (ef.dur || 0.45)) continue;
+      if (ef.kind === 'dust' || ef.kind === 'impact') {
+        const n = ef.n || 6;
+        const spread = (ef.spread || 2.0) * (dt / (ef.dur || 0.45));
+        const sc = Math.max(0.05, 1 - dt / (ef.dur || 0.45));
+        const mat = new THREE.MeshBasicMaterial({ color: ef.kind === 'impact' ? '#fef08a' : '#e2e8f0' });
+        for (let k = 0; k < n; k++) {
+          const ang = (k / n) * Math.PI * 2;
+          const m = new THREE.Mesh(new THREE.BoxGeometry(0.45 * sc, 0.45 * sc, 0.45 * sc), mat);
+          m.position.set(
+            ef.pos[0] + Math.cos(ang) * spread,
+            ef.pos[1] + Math.sin(ang) * spread,
+            (ef.pos[2] || 0.4) + dt * 1.5
+          );
+          fxGroup.add(m);
+        }
+      } else if (ef.kind === 'sparkle') {
+        const mat = new THREE.MeshBasicMaterial({ color: '#fde047' });
+        const sc = 0.5 + 0.5 * Math.sin(dt * 20);
+        const m = new THREE.Mesh(new THREE.OctahedronGeometry(0.45 * sc), mat);
+        m.position.set(ef.pos[0], ef.pos[1], (ef.pos[2] || 3.5) + dt * 2.0);
+        fxGroup.add(m);
+      }
+    }
+
+    renderer.render(scene, camera);
+    await new Promise((r) => requestAnimationFrame(r));
+  };
+
+  window.__ENGINE_READY__ = true;
+}
+
+init().catch((err) => {
+  window.__ENGINE_ERROR__ = err.stack || String(err);
+  console.error(err);
+});
+</script>
+</body>
+</html>
